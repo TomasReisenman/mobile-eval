@@ -1,0 +1,317 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[english,spanish,es-noshorthands]{babel}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\graphicspath{{figuras/}{./}}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\AtBeginDocument{\decimalpoint}
+\renewcommand{\tablename}{Tabla}
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[#1]}}}
+\newcommand{\code}[1]{\texttt{#1}}
+\renewcommand{\figurename}{Figura}
+\newcommand{\pairfig}[4]{%
+\begin{figure}[htbp]
+  \centering
+  \begin{subfigure}[t]{0.49\linewidth}\centering
+    \includegraphics[width=\linewidth]{#1}\caption{Curvas de entrenamiento y validaci\'on.}
+  \end{subfigure}\hfill
+  \begin{subfigure}[t]{0.49\linewidth}\centering
+    \includegraphics[width=\linewidth]{#2}\caption{\emph{Gap} entrenamiento $-$ validaci\'on.}
+  \end{subfigure}
+  \caption{#3}\label{#4}
+\end{figure}}
+
+\title{Comparaci\'on de optimizadores, estrategias de descongelado, \emph{dropout} y funciones de activaci\'on en el ajuste fino de MobileNetV2 para clasificaci\'on de sonidos ambientales (ESC-10)}
+
+\author{
+  Tomas Mariano Reisenman\\
+  Universidad de Palermo\\
+  \texttt{tom.manrey@gmail.com}
+}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{otherlanguage}{english}
+\begin{abstract}
+We study how four training design choices affect the fine-tuning of a pretrained MobileNetV2 for environmental sound classification on ESC-10: the optimizer (SGD, SGD with momentum, Adam, AdamW, RMSprop), the layer-unfreezing strategy (head only, last blocks, full network), the dropout probability, and the activation function of the classification head (ReLU, LeakyReLU, GELU, SiLU, Tanh). Audio clips are converted into time--frequency representations through the short-time Fourier transform (STFT) and fed to the network as images. Each factor is varied one at a time over the predefined dataset folds and repeated over three random seeds; models are selected on validation data and compared on the test partition using macro F1, accuracy, one-vs-rest ROC/macro AUC and log-loss. Plain SGD without momentum is clearly worse (macro F1 $0.678$), whereas SGD with momentum, Adam and AdamW ($0.768$--$0.779$) are statistically indistinguishable. Unfreezing the whole network improves over training the head only ($0.804$ vs.\ $0.717$) at roughly three times the training cost. Higher dropout did not help, and no head activation is firmly better than the others given the seed variability. The final configuration reaches $0.846 \pm 0.014$ accuracy, $0.842 \pm 0.015$ macro F1, $0.989 \pm 0.004$ macro AUC and $0.523 \pm 0.058$ log-loss on the test set.
+\end{abstract}
+\end{otherlanguage}
+
+\medskip
+\noindent\textbf{Palabras clave:} aprendizaje profundo, \emph{fine-tuning}, MobileNetV2, clasificaci\'on de audio, ESC-10, optimizadores, \emph{dropout}, funciones de activaci\'on.
+
+%------------------------------------------------------------
+\section{Introducci\'on}
+El ajuste fino de redes preentrenadas es una pr\'actica est\'andar cuando se dispone de pocos datos etiquetados. Sin embargo, su resultado depende de decisiones de entrenamiento que suelen fijarse por costumbre: qu\'e optimizador usar, cu\'antas capas descongelar, cu\'anta regularizaci\'on aplicar y qu\'e no-linealidad emplear en la cabeza de clasificaci\'on. En este trabajo se cuantifica el efecto de cada una de ellas sobre un problema de clasificaci\'on de sonidos ambientales, usando como base una MobileNetV2 \cite{sandler2018mobilenetv2} preentrenada y el conjunto ESC-10, subconjunto de diez clases de ESC-50 \cite{piczak2015esc}.
+
+Las se\~nales de audio se transforman al dominio tiempo--frecuencia mediante la transformada de Fourier de tiempo corto (STFT), de modo que la red procesa espectrogramas como im\'agenes. El estudio se plantea como una serie de experimentos controlados donde se var\'ia un factor por vez, se repite cada corrida con distintas semillas y se reporta la dispersi\'on, de modo de distinguir diferencias reales de ruido de entrenamiento.
+
+Las contribuciones son: (i) una comparaci\'on sistem\'atica de cinco optimizadores, tres estrategias de descongelado, un barrido de \emph{dropout} y cinco activaciones de la cabeza; (ii) la caracterizaci\'on del modelo final con m\'etricas de clasificaci\'on y curvas ROC; (iii) una discusi\'on de qu\'e diferencias son concluyentes y cu\'ales caen dentro de la variabilidad entre semillas.
+
+%------------------------------------------------------------
+\section{Materiales y m\'etodos}
+
+\subsection{Datos}
+Se utiliz\'o ESC-10, formado por diez clases de ESC-50 \cite{piczak2015esc}, con los \emph{folds} predefinidos por el conjunto de datos. Se realiz\'o un an\'alisis exploratorio inicial (distribuci\'on de clases, duraci\'on y amplitud de las se\~nales). Los cinco \emph{folds} se asignaron as\'i: entrenamiento = \emph{folds} 1, 2 y 3 ($240$ clips), validaci\'on = \emph{fold} 4 ($80$ clips) y prueba = \emph{fold} 5 ($80$ clips). La validaci\'on se emple\'o exclusivamente para seleccionar configuraciones y el test exclusivamente para reportar resultados.
+
+\subsection{Procesamiento de la se\~nal}
+Cada clip se remuestre\'o a $22050$\,Hz y de \'el se extrajo una ventana de $1.0$\,s ($22050$ muestras). En entrenamiento la ventana se elige al azar en cada \'epoca, lo que act\'ua como aumento de datos; en validaci\'on y prueba se usa la ventana de mayor energ\'ia RMS, de modo que la evaluaci\'on sea determinista. Sobre cada ventana se calcul\'o la STFT de PyTorch \cite{paszke2019pytorch} con ventana de Hann, $N_{\mathrm{FFT}}=1024$ y salto (\emph{hop}) de $256$ muestras. La magnitud se proyect\'o sobre $128$ bandas mel y se convirti\'o a decibeles mediante $20\log_{10}(\text{magnitud})$. El espectrograma resultante se normaliz\'o con la media y el desv\'io calculados \'unicamente con el conjunto de entrenamiento, se replic\'o en tres canales y se redimension\'o a $224\times 224$ con interpolaci\'on bilineal, que es la entrada esperada por MobileNetV2. No se implement\'o una FFT propia: se utiliz\'o \'unicamente la rutina nativa. Las Figuras~\ref{fig:clases}--\ref{fig:lote} muestran ejemplos por clase, propiedades de los clips y un lote ya procesado.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{onda_y_espectrograma_por_clase.png}
+  \caption{Forma de onda y espectrograma de un ejemplo por clase.}\label{fig:clases}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{propiedades_audio.png}
+  \caption{Propiedades de los clips de audio de ESC-10.}\label{fig:props}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{lote_procesado.png}
+  \caption{Lote de entrada ya procesado (ventana de $1.0$\,s, espectrograma mel en dB, normalizado).}\label{fig:lote}
+\end{figure}
+
+\subsection{Modelo}
+Se parti\'o de MobileNetV2 con pesos preentrenados en ImageNet (\code{IMAGENET1K\_V1} de \code{torchvision}), cuyo clasificador original se reemplaz\'o por la cabeza
+\[
+\text{Dropout}(p)\rightarrow \text{Linear}(1280,256)\rightarrow \text{Activaci\'on}\rightarrow \text{Dropout}(p)\rightarrow \text{Linear}(256,10).
+\]
+En la configuraci\'on base, el \emph{backbone} conserva su activaci\'on original ReLU6.
+
+\subsection{Factores y sustituciones}
+Se estudiaron cuatro factores. Para cada uno se sustituy\'o el componente base por las alternativas listadas:
+
+\begin{description}
+  \item[Optimizador.] SGD (sin \emph{momentum}), SGD con \emph{momentum}, Adam \cite{kingma2015adam}, AdamW \cite{loshchilov2019adamw} y RMSprop \cite{tieleman2012rmsprop}. Las tasas de aprendizaje base fueron $10^{-2}$ para SGD y SGD con \emph{momentum}, y $10^{-3}$ para Adam, AdamW y RMSprop; SGD con \emph{momentum} usa $0.9$, AdamW usa \emph{weight decay} de $10^{-2}$, y SGD simple y los dem\'as optimizadores no usan \emph{momentum} ni \emph{weight decay}. Todos se ejecutaron con el mismo n\'umero de \'epocas.
+  \item[Descongelado.] \code{head\_only} (solo se entrena la cabeza, el \emph{backbone} permanece congelado), \code{last\_blocks} (se descongelan \code{features[14:]}: los cuatro \'ultimos bloques residuales invertidos, \'indices 14 a 17, y la convoluci\'on $1\times1$ final de $1280$ canales, \'indice 18; el resto del \emph{backbone} permanece congelado con sus capas BatchNorm en modo \code{eval}) y \code{full} (se entrena toda la red).
+  \item[\emph{Dropout}.] Se barri\'o la probabilidad $p$ de las dos capas de \emph{dropout} de la cabeza sobre la grilla $\{0.0,\,0.2,\,0.5,\,0.7\}$. El valor $p=0.3$ usado en la l\'inea base original no forma parte de la grilla, por lo que no se evalu\'o y no puede compararse con los resultados reportados.
+  \item[Activaci\'on de la cabeza.] ReLU, LeakyReLU, GELU \cite{hendrycks2016gelu}, SiLU \cite{elfwing2018silu} y Tanh, sustituyendo la activaci\'on de la capa oculta de la cabeza y manteniendo ReLU6 en el \emph{backbone}.
+\end{description}
+
+\subsection{Protocolo experimental}
+Las configuraciones se identifican con la clave
+\[
+\code{optimizador|descongelado|dropout|act\_cabeza|act\_backbone|lr},
+\]
+por ejemplo \code{adam|full|0.0|relu|relu6|0.003}. El procedimiento fue secuencial y de un factor por vez:
+\begin{enumerate}
+  \item[0.] \textbf{Tasa de aprendizaje.} Para cada optimizador se prob\'o $\{\text{base}/3,\ \text{base},\ 3\cdot\text{base}\}$ con una sola semilla y se eligi\'o el valor en validaci\'on. Para Adam result\'o $3\times10^{-3}$ (base $\times 3$), valor que forma parte de la configuraci\'on global.
+  \item \textbf{Optimizador.}
+  \item \textbf{Descongelado.}
+  \item \textbf{\emph{Dropout}.}
+  \item \textbf{Activaci\'on de la cabeza.}
+\end{enumerate}
+En cada paso se fij\'o el mejor valor y se lo us\'o como base en el siguiente. El criterio de selecci\'on fue la media entre semillas del F1 macro de validaci\'on, medido en la \'epoca de menor p\'erdida de validaci\'on (la de los pesos usados en test), con desempate por menor p\'erdida de validaci\'on media; el conjunto de prueba no intervino en ninguna selecci\'on. Salvo el barrido de tasa de aprendizaje, cada configuraci\'on se repiti\'o con tres semillas (0, 1 y 2) y se reportan media y desv\'io est\'andar entre semillas.
+
+Cada corrida usa $30$ \'epocas, entrop\'ia cruzada, \emph{batch size} de $32$ y \emph{scheduler} \code{CosineAnnealingLR}, y conserva los pesos de la \'epoca con menor p\'erdida de validaci\'on. Cuando el \emph{backbone} es entrenable, su tasa de aprendizaje es la de la cabeza multiplicada por $0.1$. La configuraci\'on global resultante se evalu\'o finalmente sobre el conjunto de prueba. La activaci\'on del \emph{backbone} se mantuvo en ReLU6 en todos los experimentos; no se corri\'o el experimento opcional de sustituirla.
+
+\subsection{M\'etricas}
+La m\'etrica principal es el F1 macro sobre test, que promedia el F1 de cada clase con igual peso. Se reportan adem\'as: exactitud (\emph{accuracy}); curvas ROC uno-contra-resto y \'area bajo la curva (AUC) promediada de forma macro \cite{fawcett2006roc}, que mide qu\'e tan bien las probabilidades ordenan las clases independientemente del umbral de decisi\'on; la p\'erdida logar\'itmica (\emph{log-loss}), que penaliza probabilidades mal calibradas; y las curvas de entrenamiento y validaci\'on junto con su brecha (\emph{gap}) para detectar sobreajuste. Una diferencia se considera concluyente solo si supera la dispersi\'on entre semillas.
+
+%------------------------------------------------------------
+\section{Resultados}
+
+\subsection{Optimizadores}
+La Tabla~\ref{tab:opt} resume el F1 macro en test. SGD sin \emph{momentum} obtiene el valor m\'as bajo y RMSprop queda en una posici\'on intermedia. SGD con \emph{momentum}, AdamW y Adam se ubican en el rango $0.768$--$0.779$: la mayor diferencia entre ellos ($0.011$, entre SGD con \emph{momentum} y Adam) es menor que los desv\'ios entre semillas. Las curvas y los \emph{gaps} se muestran en la Figura~\ref{fig:opt}. La validaci\'on seleccion\'o Adam, que no coincide con el mejor en test (SGD con \emph{momentum}), lo que ilustra el ruido de un conjunto de prueba de $80$ clips. El \emph{gap} de exactitud entrenamiento $-$ validaci\'on en la \'ultima \'epoca fue mayor en SGD con \emph{momentum} ($+0.033$) y menor en Adam ($+0.011$). El tiempo medio por corrida fue de unos $7$\,s en todos los casos.
+
+\begin{table}[h]
+\centering
+\caption{F1 macro en test por optimizador (media $\pm$ desv\'io sobre 3 semillas).}
+\label{tab:opt}
+\begin{tabular}{lc}
+\toprule
+Optimizador & F1 macro \\
+\midrule
+SGD & $0.678 \pm 0.016$ \\
+SGD + \emph{momentum} & $0.779 \pm 0.027$ \\
+Adam (elegido en validaci\'on) & $0.768 \pm 0.020$ \\
+AdamW & $0.774 \pm 0.031$ \\
+RMSprop & $0.735 \pm 0.012$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\pairfig{curvas_train_val_optimizadores.png}{gap_train_val_optimizadores.png}{Curvas y \emph{gap} por optimizador.}{fig:opt}
+
+\subsection{Estrategia de descongelado}
+El F1 macro crece con la cantidad de capas entrenables (Tabla~\ref{tab:unfreeze}). La brecha entre \code{head\_only} y \code{full} ($0.087$) supera la dispersi\'on entre semillas, mientras que la diferencia entre \code{full} y \code{last\_blocks} ($0.037$) no es concluyente. Ver Figura~\ref{fig:unfreeze}. El \emph{gap} de exactitud fue mayor en \code{head\_only} ($+0.040$) y menor en \code{full} ($-0.033$). El tiempo medio por corrida pasa de $6$\,s en \code{head\_only} a $18$\,s en \code{full}.
+
+\begin{table}[h]
+\centering
+\caption{F1 macro en test por estrategia de descongelado (media $\pm$ desv\'io sobre 3 semillas).}
+\label{tab:unfreeze}
+\begin{tabular}{lc}
+\toprule
+Estrategia & F1 macro \\
+\midrule
+\code{head\_only} & $0.717 \pm 0.015$ \\
+\code{last\_blocks} & $0.768 \pm 0.020$ \\
+\code{full} (elegido en validaci\'on) & $0.804 \pm 0.049$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\pairfig{curvas_train_val_descongelado.png}{gap_train_val_descongelado.png}{Curvas y \emph{gap} por estrategia de descongelado.}{fig:unfreeze}
+
+\subsection{\emph{Dropout}}
+El F1 macro disminuye al aumentar $p$ (Tabla~\ref{tab:dropout}). $p=0.0$ supera a $p=0.2$ por $0.027$, m\'as que el desv\'io de esa opci\'on, y supera a $p=0.7$ por $0.049$, m\'as que el desv\'io de ambas; ambas comparaciones deben leerse con cautela por el tama\~no del conjunto de prueba ($80$ clips). Ver Figura~\ref{fig:dropout}. El \emph{gap} de exactitud fue pr\'acticamente nulo con $p=0.2$ ($-0.001$) y el m\'as negativo con $p=0.7$ ($-0.082$). El tiempo medio por corrida fue de unos $17$\,s en todos los casos.
+
+\begin{table}[h]
+\centering
+\caption{F1 macro en test por probabilidad de \emph{dropout} (media $\pm$ desv\'io sobre 3 semillas).}
+\label{tab:dropout}
+\begin{tabular}{lcccc}
+\toprule
+$p$ & 0.0 & 0.2 & 0.5 & 0.7 \\
+\midrule
+F1 macro & $0.842 \pm 0.015$ & $0.815 \pm 0.006$ & $0.808 \pm 0.037$ & $0.793 \pm 0.040$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\pairfig{curvas_train_val_dropout.png}{gap_train_val_dropout.png}{Curvas y \emph{gap} por probabilidad de \emph{dropout}.}{fig:dropout}
+
+\subsection{Activaci\'on de la cabeza}
+Tanh y GELU obtienen los valores m\'as altos (diferencia entre ambas de $0.003$), ReLU y LeakyReLU quedan dentro del desv\'io, y SiLU es la m\'as baja (Tabla~\ref{tab:act}). Con desv\'ios de $\pm 0.015$--$0.057$ ninguna diferencia es firme. La validaci\'on seleccion\'o ReLU, que no coincide con el mejor en test (Tanh), otra muestra del ruido de un conjunto de prueba chico. Ver Figura~\ref{fig:act}. El \emph{gap} de exactitud fue mayor en GELU ($-0.014$) y menor en ReLU ($-0.040$). El tiempo medio por corrida fue de unos $17$\,s en todos los casos.
+
+\begin{table}[h]
+\centering
+\caption{F1 macro en test por activaci\'on de la cabeza (media $\pm$ desv\'io sobre 3 semillas).}
+\label{tab:act}
+\begin{tabular}{lc}
+\toprule
+Activaci\'on & F1 macro \\
+\midrule
+Tanh & $0.866 \pm 0.057$ \\
+GELU & $0.863 \pm 0.034$ \\
+ReLU (elegida en validaci\'on) & $0.842 \pm 0.015$ \\
+LeakyReLU & $0.834 \pm 0.022$ \\
+SiLU & $0.804 \pm 0.032$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\pairfig{curvas_train_val_activacion_cabeza.png}{gap_train_val_activacion_cabeza.png}{Curvas y \emph{gap} por activaci\'on de la cabeza.}{fig:act}
+
+\subsection{Configuraci\'on global}
+La configuraci\'on final \code{adam|full|0.0|relu|relu6|0.003} alcanza, sobre el conjunto de prueba, los valores de la Tabla~\ref{tab:global}; la Figura~\ref{fig:roc} muestra las curvas ROC y la matriz de confusi\'on, y la Figura~\ref{fig:f1} resume el F1 macro de todos los experimentos.
+
+\begin{table}[h]
+\centering
+\caption{Desempe\~no de la configuraci\'on global en test (media $\pm$ desv\'io entre semillas).}
+\label{tab:global}
+\begin{tabular}{lc}
+\toprule
+M\'etrica & Valor \\
+\midrule
+Accuracy & $0.846 \pm 0.014$ \\
+F1 macro & $0.842 \pm 0.015$ \\
+AUC macro (OvR) & $0.989 \pm 0.004$ \\
+Log-loss & $0.523 \pm 0.058$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{roc_y_matriz_confusion.png}
+  \caption{Curvas ROC uno-contra-resto y matriz de confusi\'on de la configuraci\'on global en test.}\label{fig:roc}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.85\linewidth]{f1_test_por_experimento.png}
+  \caption{F1 macro en test por experimento (media $\pm$ desv\'io sobre 3 semillas).}\label{fig:f1}
+\end{figure}
+
+%------------------------------------------------------------
+\section{Discusi\'on}
+\paragraph{Optimizadores.} La inferioridad de SGD sin \emph{momentum} es la \'unica diferencia clara entre optimizadores; entre SGD con \emph{momentum}, Adam y AdamW las diferencias est\'an dentro del ruido, por lo que la elecci\'on de Adam por validaci\'on no implica una superioridad demostrada.
+
+\paragraph{Descongelado.} Entrenar la red completa mejora respecto de entrenar solo la cabeza, lo que sugiere que las representaciones preentrenadas en im\'agenes se benefician de adaptarse al dominio de los espectrogramas. La ventaja de \code{full} sobre \code{last\_blocks} no es concluyente y su costo es aproximadamente tres veces mayor.
+
+\paragraph{\emph{Dropout}.} Con $30$ \'epocas no se observa sobreajuste que justifique regularizar con \emph{dropout} alto: el F1 desciende al aumentar $p$ y los \emph{gaps} de exactitud entre entrenamiento y validaci\'on son nulos o negativos (en entrenamiento la ventana temporal es aleatoria y hay \emph{dropout} activo, lo que explica en parte que la validaci\'on supere al entrenamiento). Como la l\'inea base original usaba $p=0.3$, valor ausente de la grilla, no es posible compararla directamente con los valores evaluados.
+
+\paragraph{Activaciones.} Tanh y GELU quedan arriba, pero dado el desv\'io entre semillas, ninguna de las cinco opciones puede declararse mejor de manera firme.
+
+\paragraph{M\'etricas del modelo final.} Un AUC macro de $0.989$ frente a un F1 macro de $0.842$ indica que las clases se ordenan bien por probabilidad, aunque en ocasiones se confunden en la decisi\'on final por umbral. Un log-loss de $0.523$ sugiere adem\'as margen de mejora en la calibraci\'on de las probabilidades.
+
+\paragraph{Limitaciones.} El dise\~no de un factor por vez no captura interacciones entre factores, el n\'umero de semillas ($3$) es reducido, la tasa de aprendizaje se ajust\'o con una sola semilla, la activaci\'on del \emph{backbone} no se vari\'o y ESC-10 es un conjunto peque\~no, por lo que las diferencias menores que la dispersi\'on no deben interpretarse como efectos reales.
+
+%------------------------------------------------------------
+\section{Conclusiones}
+\begin{itemize}
+  \item \textbf{Optimizadores.} SGD sin \emph{momentum} es claramente peor ($0.678 \pm 0.016$). SGD con \emph{momentum} ($0.779 \pm 0.027$), AdamW ($0.774 \pm 0.031$) y Adam ($0.768 \pm 0.020$) no se distinguen entre s\'i; RMSprop queda intermedio ($0.735 \pm 0.012$). La validaci\'on eligi\'o Adam, que no coincide con el mejor en test, lo que ilustra el ruido de un test chico.
+  \item \textbf{Descongelado.} \code{head\_only} ($0.717 \pm 0.015$) $<$ \code{last\_blocks} ($0.768 \pm 0.020$) $<$ \code{full} ($0.804 \pm 0.049$). La brecha entre \code{head\_only} y \code{full} ($0.087$) supera los desv\'ios, pero \code{full} frente a \code{last\_blocks} ($0.037$) no es concluyente. \code{full} cuesta cerca de tres veces m\'as tiempo ($6$\,s a $18$\,s por corrida).
+  \item \textbf{\emph{Dropout}.} El F1 baja al subir $p$ ($0.842 \to 0.815 \to 0.808 \to 0.793$); $p=0.0$ supera a $p=0.2$ y a $p=0.7$ por m\'as que los desv\'ios, aunque con un test de $80$ clips. Con $30$ \'epocas no se observa sobreajuste que justifique regularizar. El valor $p=0.3$ de la l\'inea base original no estaba en la grilla y no puede compararse.
+  \item \textbf{Activaci\'on de la cabeza.} Tanh ($0.866 \pm 0.057$) y GELU ($0.863 \pm 0.034$) quedan arriba, pero ReLU ($0.842 \pm 0.015$) y LeakyReLU ($0.834 \pm 0.022$) est\'an dentro del desv\'io; SiLU ($0.804 \pm 0.032$) es la m\'as baja. Ninguna diferencia es firme. La validaci\'on eligi\'o ReLU, que no coincide con el mejor en test (Tanh).
+  \item \textbf{Configuraci\'on global} (\code{adam|full|0.0|relu|relu6|0.003}). Accuracy $0.846 \pm 0.014$, F1 macro $0.842 \pm 0.015$, AUC macro $0.989 \pm 0.004$ y log-loss $0.523 \pm 0.058$. El AUC alto frente al F1 de $0.84$ indica que las clases se ordenan bien por probabilidad aunque a veces se confunden en la decisi\'on final.
+\end{itemize}
+
+%------------------------------------------------------------
+\begin{thebibliography}{99}
+
+\bibitem{sandler2018mobilenetv2}
+M.~Sandler, A.~Howard, M.~Zhu, A.~Zhmoginov, and L.-C. Chen.
+\newblock MobileNetV2: Inverted residuals and linear bottlenecks.
+\newblock In \emph{Proc. IEEE/CVF Conf. on Computer Vision and Pattern Recognition (CVPR)}, 2018.
+
+\bibitem{piczak2015esc}
+K.~J. Piczak.
+\newblock ESC: Dataset for environmental sound classification.
+\newblock In \emph{Proc. 23rd ACM Int. Conf. on Multimedia}, 2015.
+
+\bibitem{paszke2019pytorch}
+A.~Paszke et~al.
+\newblock PyTorch: An imperative style, high-performance deep learning library.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2019.
+
+\bibitem{kingma2015adam}
+D.~P. Kingma and J.~Ba.
+\newblock Adam: A method for stochastic optimization.
+\newblock In \emph{Int. Conf. on Learning Representations (ICLR)}, 2015.
+
+\bibitem{loshchilov2019adamw}
+I.~Loshchilov and F.~Hutter.
+\newblock Decoupled weight decay regularization.
+\newblock In \emph{Int. Conf. on Learning Representations (ICLR)}, 2019.
+
+\bibitem{tieleman2012rmsprop}
+T.~Tieleman and G.~Hinton.
+\newblock Lecture 6.5 -- RMSprop: Divide the gradient by a running average of its recent magnitude.
+\newblock \emph{COURSERA: Neural Networks for Machine Learning}, 2012.
+
+\bibitem{hendrycks2016gelu}
+D.~Hendrycks and K.~Gimpel.
+\newblock Gaussian error linear units (GELUs).
+\newblock \emph{arXiv preprint arXiv:1606.08415}, 2016.
+
+\bibitem{elfwing2018silu}
+S.~Elfwing, E.~Uchibe, and K.~Doya.
+\newblock Sigmoid-weighted linear units for neural network function approximation in reinforcement learning.
+\newblock \emph{Neural Networks}, 107:3--11, 2018.
+
+\bibitem{fawcett2006roc}
+T.~Fawcett.
+\newblock An introduction to ROC analysis.
+\newblock \emph{Pattern Recognition Letters}, 27(8):861--874, 2006.
+
+\end{thebibliography}
+
+\end{document}
